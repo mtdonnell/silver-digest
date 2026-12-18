@@ -11,3 +11,7 @@ openpyxl==3.1.5
 # system tz database (notably Windows). Harmless on Linux, where the
 # Dockerfile installs the OS tzdata package instead.
 tzdata
+
+# discord_bot.py only. 2.5+ because 2.4 imports audioop, which Python 3.13
+# removed.
+discord.py==2.5.2

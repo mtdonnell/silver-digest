@@ -33,6 +33,8 @@ CHANNELS, CHEAPEST-TO-START FIRST
                   codes require A2P 10DLC brand/campaign registration, which
                   takes days to clear; unregistered traffic gets filtered by
                   the carriers rather than rejected, so it fails silently.
+  discord         A channel webhook. Free, no bot to host, carries files,
+                  full breakdown like Telegram.
   twilio_whatsapp WhatsApp. See the long note on send_twilio_whatsapp below --
                   this one has a constraint that will bite you at 3am if you
                   do not read it.
@@ -434,11 +436,137 @@ def send_telegram(subject: str, short_body: str, long_body: str, ok: bool) -> No
 
 
 # ===========================================================================
+#  DISCORD
+# ===========================================================================
+#  Two ways in, use either or both:
+#
+#    DISCORD_BOT_TOKEN + DISCORD_CHANNEL_ID   The same bot that answers
+#        /sales in discord_bot.py posts the scheduled digests too. One app to
+#        set up, and the token never leaves .env.
+#    DISCORD_WEBHOOK_URL   A channel webhook: no bot at all. Server Settings >
+#        Integrations > Webhooks > New Webhook > Copy URL. The URL is the
+#        credential -- anyone holding it can post to that channel.
+#
+#  Both take comma-separated lists.
+# ===========================================================================
+
+DISCORD_LIMIT = 2000           # hard cap on a single message's content
+DISCORD_API = "https://discord.com/api/v10"
+
+
+def _discord_targets() -> list[tuple[str, dict[str, str]]]:
+    """(post URL, extra headers) for every configured channel."""
+    out: list[tuple[str, dict[str, str]]] = []
+    token = os.environ.get("DISCORD_BOT_TOKEN", "").strip()
+    if token:
+        for ch in _env_list("DISCORD_CHANNEL_ID"):
+            out.append((f"{DISCORD_API}/channels/{ch}/messages",
+                        {"Authorization": f"Bot {token}"}))
+    for url in _env_list("DISCORD_WEBHOOK_URL"):
+        # ?wait=true makes a webhook confirm the message was created instead
+        # of answering 204 before it has checked anything.
+        out.append((url + ("&" if "?" in url else "?") + "wait=true", {}))
+    return out
+
+
+def _discord_post(url: str, headers: dict[str, str], data: bytes,
+                  ctype: str) -> None:
+    req = urllib.request.Request(url, data=data, headers={
+        **headers, "Content-Type": ctype,
+        # Discord's edge rejects urllib's default User-Agent with a 403.
+        "User-Agent": "DiscordBot (https://github.com/mtdonnell/silver-digest, 1)"})
+    try:
+        with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT * 2) as resp:
+            resp.read()
+    except urllib.error.HTTPError as e:
+        raise RuntimeError(f"Discord HTTP {e.code}: "
+                           f"{e.read().decode(errors='replace')[:200]}") from None
+
+
+def _discord_chunks(subject: str, body: str) -> list[str]:
+    """
+    <=2000-char messages, split on line boundaries. The body goes in a code
+    block for the same reason Telegram's goes in <pre>: it is column-aligned.
+    """
+    header = f"**{subject}**\n"
+    fence = "```"
+    budget = DISCORD_LIMIT - len(header) - 2 * len(fence) - 8
+    out: list[str] = []
+    current: list[str] = []
+    size = 0
+    for line in body.replace(fence, "'''").splitlines():
+        if size + len(line) + 1 > budget and current:
+            out.append(f"{header}{fence}\n" + "\n".join(current) + f"\n{fence}")
+            current, size = [], 0
+        current.append(line)
+        size += len(line) + 1
+    if current or not out:
+        out.append(f"{header}{fence}\n" + "\n".join(current) + f"\n{fence}")
+    return out
+
+
+def send_discord(subject: str, short_body: str, long_body: str, ok: bool) -> None:
+    """Discord gets the full breakdown, like Telegram."""
+    targets = _discord_targets()
+    if not targets:
+        raise RuntimeError("set DISCORD_BOT_TOKEN + DISCORD_CHANNEL_ID, "
+                           "or DISCORD_WEBHOOK_URL")
+    messages = _discord_chunks(subject, long_body)
+    for url, headers in targets:
+        for text in messages:
+            _discord_post(url, headers, json.dumps({
+                "content": text,
+                "allowed_mentions": {"parse": []},   # never ping anyone
+            }).encode(), "application/json")
+    log.info("discord sent to %d channel(s) (%d message(s))",
+             len(targets), len(messages))
+
+
+def discord_send_document(url: str, headers: dict[str, str],
+                          path: pathlib.Path, caption: str = "") -> None:
+    """Upload one file. Hand-rolled multipart: no extra deps."""
+    boundary = uuid.uuid4().hex
+    payload = json.dumps({"content": caption, "allowed_mentions": {"parse": []}})
+    body = (f'--{boundary}\r\nContent-Disposition: form-data; '
+            f'name="payload_json"\r\nContent-Type: application/json\r\n\r\n'
+            f'{payload}\r\n'
+            f'--{boundary}\r\nContent-Disposition: form-data; '
+            f'name="files[0]"; filename="{path.name}"\r\n'
+            f'Content-Type: application/octet-stream\r\n\r\n').encode()
+    body += path.read_bytes() + f"\r\n--{boundary}--\r\n".encode()
+    _discord_post(url, headers, body, f"multipart/form-data; boundary={boundary}")
+
+
+def send_document_all(path: pathlib.Path, caption: str = "") -> list[str]:
+    """
+    Attach a file on every configured channel that can carry one. Returns
+    error strings, like send_all. A channel with no file support is skipped
+    with a warning rather than reported as a failure.
+    """
+    errors: list[str] = []
+    for name in configured_channels():
+        try:
+            if name == "telegram":
+                for chat in _env_list("TELEGRAM_CHAT_ID"):
+                    telegram_send_document(chat, path, caption)
+            elif name == "discord":
+                for url, headers in _discord_targets():
+                    discord_send_document(url, headers, path, caption)
+            else:
+                log.warning("%s cannot carry %s -- not attached", name, path.name)
+        except Exception as e:
+            errors.append(f"{name} document: {type(e).__name__}: {e}")
+            log.error("attaching %s failed -- %s", path.name, errors[-1])
+    return errors
+
+
+# ===========================================================================
 #  DISPATCH
 # ===========================================================================
 
 CHANNELS = {
     "telegram": send_telegram,
+    "discord": send_discord,
     "smtp": send_smtp,
     "sms_gateway": send_sms_gateway,
     "twilio_sms": send_twilio_sms,
@@ -458,6 +586,8 @@ def configured_channels() -> list[str]:
     inferred = []
     if os.environ.get("TELEGRAM_BOT_TOKEN") and os.environ.get("TELEGRAM_CHAT_ID"):
         inferred.append("telegram")
+    if _discord_targets():
+        inferred.append("discord")
     if os.environ.get("SMTP_HOST") and os.environ.get("DIGEST_TO"):
         inferred.append("smtp")
     if os.environ.get("SMS_GATEWAY_TO"):

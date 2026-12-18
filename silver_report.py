@@ -174,6 +174,10 @@ SELECTORS: dict[str, str] = {
     # The live report labels its columns "Sold Qty." and "Amt." (recon
     # 2026-10-20), so "Sold Qty" is the one that actually matches.
     "items_report_markers": "Sold Qty|Sold Quantity|Net Sales Amount|Avg. Price|Avg Price",
+    # Employee Activity (reportType=ca, left-nav "Employee Activity"): one row
+    # per employee who rang a sale, with their gross, discounts, returns and
+    # net. The column header is present even on a day with no sales.
+    "employees_report_marker": "Employee Name",
 
     # --- Export: CONFIRMED from recon --------------------------------------
     # Not a menu at all. It is a classic ASP.NET ReportViewer toolbar: a
@@ -412,6 +416,62 @@ def verify_totals(metrics: dict[str, str]) -> list[str]:
     return problems
 
 
+def itemized_discounts(raw_text: str) -> float | None:
+    """
+    Sum the report's "Discount Names" list from the rendered page text.
+
+    The page lists each discount as three lines (name, quantity, amount)
+    between the "Discount Amount" column heading and the "Price Overrides"
+    section. Anything that does not look exactly like that returns None, so
+    the caller keeps refusing the numbers rather than trusting a misread.
+    """
+    lines = [ln.strip() for ln in (raw_text or "").splitlines()]
+    try:
+        start = lines.index("Discount Amount") + 1
+        end = lines.index("Price Overrides", start)
+    except ValueError:
+        return None
+    block = lines[start:end]
+    if not block or len(block) % 3:
+        return None
+    total = 0.0
+    for i in range(0, len(block), 3):
+        qty, amount = block[i + 1], to_float(block[i + 2])
+        if not qty.isdigit() or amount is None or "$" not in block[i + 2]:
+            return None
+        total += amount
+    return round(total, 2)
+
+
+def reconcile_with_itemized_discounts(metrics: dict[str, str],
+                                      raw_text: str) -> str | None:
+    """
+    Second opinion for one specific failure, seen once in production.
+
+    The report's header "Discounts" figure was a few dollars lower than the
+    sum of its own Discount Names list, while net, tax, ticket total and
+    payments all agreed with each other. Using the itemized sum, gross less
+    discounts less overrides less returns landed on net sales to the penny. So
+    the columns had not moved; one of the report's own subtotals was wrong.
+
+    If, and only if, swapping in the itemized sum makes BOTH identities hold,
+    the swap is applied to `metrics` and a note for the digest is returned.
+    Otherwise metrics are untouched and None is returned, and the run fails
+    exactly as before.
+    """
+    itemized = itemized_discounts(raw_text)
+    header = to_float(metrics.get("discounts", ""))
+    if itemized is None or header is None or abs(itemized - header) < 0.005:
+        return None
+    trial = dict(metrics)
+    trial["discounts"] = f"{itemized:.2f}"
+    if verify_totals(trial):
+        return None
+    metrics["discounts"] = trial["discounts"]
+    return (f"Discounts ${itemized:,.2f} is the sum of Silver's itemized "
+            f"list; its summary line said ${header:,.2f}")
+
+
 # ===========================================================================
 #  CONFIG
 # ===========================================================================
@@ -437,6 +497,16 @@ class ItemSale:
 
 
 @dataclass
+class EmployeeSale:
+    name: str
+    gross_sales: float
+    discounts: float
+    returns: float
+    net_sales: float
+    transactions: int
+
+
+@dataclass
 class StoreResult:
     store: str
     business_day: str
@@ -450,6 +520,16 @@ class StoreResult:
     # can be traced to how it was captured.
     source: str = ""
     export_file: str = ""
+    # Per-employee breakdown from Employee Activity. None means it was not
+    # captured (see employees_error); an empty list means nobody rang a sale.
+    employees: list[EmployeeSale] | None = None
+    employees_error: str = ""
+    # Things the reader should know about figures that WERE accepted, shown
+    # under the store in the digest.
+    notes: list[str] = field(default_factory=list)
+    # Itemized discounts minus Silver's summary figure, when the itemized sum
+    # had to be used (see reconcile_with_itemized_discounts). Normally 0.
+    discount_gap: float = 0.0
 
 
 def get_stores() -> list[Store]:
@@ -837,6 +917,8 @@ def _report_markers(report_type: str) -> list[str]:
     if report_type == "is":
         return [m.strip() for m in SELECTORS["items_report_markers"].split("|")
                 if m.strip()]
+    if report_type == "ca":
+        return [SELECTORS["employees_report_marker"]]
     return [SELECTORS["report_marker"]]
 
 
@@ -859,7 +941,8 @@ def open_report(page: Page, start: date, end: date,
     clicking through the UI if the direct URL does not render, because direct
     navigation may depend on session state the shell sets up first.
 
-    report_type: ds = Daily Summary, is = Item Sales (left-nav showPage('is')).
+    report_type: ds = Daily Summary, is = Item Sales (left-nav showPage('is')),
+    ca = Employee Activity.
     """
     markers = _report_markers(report_type)
     if SELECTORS.get("report_url"):
@@ -1361,12 +1444,28 @@ def run_store(store: Store, start: date, end: date,
             if result.ok and result.source == "export":
                 problems = verify_totals(result.metrics)
                 if problems:
+                    header = to_float(result.metrics.get("discounts", ""))
+                    note = reconcile_with_itemized_discounts(result.metrics,
+                                                             result.raw_text)
+                    if note:
+                        result.discount_gap = round(
+                            to_float(result.metrics["discounts"]) - header, 2)
+                        log.warning("[%s] header totals did not reconcile (%s) "
+                                    "but do with the itemized discounts -- "
+                                    "accepted. %s", store.name,
+                                    "; ".join(problems), note)
+                        result.notes.append(note)
+                        problems = []
+                if problems:
                     result.ok = False
                     result.error = "Totals did not reconcile -- " + "; ".join(problems)
                     log.error("[%s] %s", store.name, result.error)
 
             log.info("[%s] captured %d metrics via %s",
                      store.name, len(result.metrics), result.source)
+
+            if result.ok:
+                capture_employees(page, store, start, end, result)
         except Exception as e:
             result.error = f"{type(e).__name__}: {e}"
             log.error("[%s] FAILED: %s", store.name, result.error)
@@ -1437,6 +1536,102 @@ def run_store_items(store: Store, start: date, end: date,
             ctx.close()
             browser.close()
     return result
+
+
+# ---------------------------------------------------------------------------
+#  Employee Activity -- who rang what
+# ---------------------------------------------------------------------------
+#  The export is headerless like the others. Each row is one employee:
+#
+#    0 name, 1 gross, 2 discount qty, 3 discount $, 4 return qty, 5 return $,
+#    6 net, 7 transactions, 8 avg sale, 9 cleared tickets, 10 cleared items,
+#    11 no sales, then 12.. the report's Totals row repeated on every line
+#    (12 gross ... 17 net, 18 transactions).
+#
+#  Read by position, so it is held to the same standard as the Daily Summary:
+#  every row must satisfy gross - discounts - returns = net, and the employee
+#  nets must add up to the report's own total. A shifted column fails both.
+# ---------------------------------------------------------------------------
+
+def parse_employee_export(path: pathlib.Path,
+                          discount_gap: float = 0.0) -> list[EmployeeSale]:
+    """
+    discount_gap: how far Silver's summary "Discounts" fell short of its own
+    itemized list on the Daily Summary for the same range (normally 0). The
+    Employee Activity report repeats that shortfall, so rows that miss by
+    exactly that much in total are accepted; any other miss is still refused.
+    """
+    # utf-8-sig: the file starts with a BOM, which would otherwise end up
+    # glued to the first employee's name.
+    with path.open(newline="", encoding="utf-8-sig") as fh:
+        rows = [r for r in csv.reader(fh) if any(c.strip() for c in r)]
+    if not rows:
+        return []                        # nobody rang a sale in this range
+
+    out: list[EmployeeSale] = []
+    report_net: float | None = None
+    unexplained = 0.0
+    first_bad = ""
+    for row in rows:
+        if len(row) < 19:
+            raise RuntimeError(f"Employee Activity row has {len(row)} fields, "
+                               f"expected at least 19: {row[:3]}")
+        gross, disc, ret, net = (to_float(row[i]) for i in (1, 3, 5, 6))
+        trans = to_float(row[7])
+        if None in (gross, disc, ret, net, trans) or not row[0].strip():
+            raise RuntimeError(f"Employee Activity row did not parse: {row[:8]}")
+        resid = gross - disc - abs(ret) - net
+        if abs(resid) > max(0.02, abs(gross) * 1e-4):
+            unexplained += resid
+            first_bad = first_bad or (
+                f"Employee Activity row does not reconcile (gross {gross} - "
+                f"discounts {disc} - returns {ret} != net {net}) -- the column "
+                f"layout has probably changed")
+        report_net = to_float(row[17])
+        out.append(EmployeeSale(name=row[0].strip(), gross_sales=gross,
+                                discounts=disc, returns=ret, net_sales=net,
+                                transactions=int(trans)))
+
+    if first_bad and (abs(discount_gap) < 0.005
+                      or abs(unexplained - discount_gap) > 0.02):
+        raise RuntimeError(first_bad)
+
+    total = round(sum(e.net_sales for e in out), 2)
+    if report_net is None or abs(total - report_net) > 0.02:
+        raise RuntimeError(f"employee nets sum to {total}, but the report's "
+                           f"total is {report_net}")
+    return sorted(out, key=lambda e: -e.net_sales)
+
+
+def capture_employees(page: Page, store: Store, start: date, end: date,
+                      result: StoreResult) -> None:
+    """
+    Add the per-employee breakdown to an already logged-in run.
+
+    Never raises: the store's totals are the job, and a breakdown that failed
+    must not cost the digest. The failure is shown in the digest instead.
+    """
+    try:
+        open_report(page, start, end, report_type="ca")
+        export = download_export(page, store, start, end, kind="ca")
+        if export is None:
+            raise RuntimeError("Employee Activity export did not download")
+        result.employees = parse_employee_export(export, result.discount_gap)
+        store_net = to_float(result.metrics.get("net_sales", ""))
+        staff_net = round(sum(e.net_sales for e in result.employees), 2)
+        if store_net is not None and abs(store_net - staff_net) > 0.02:
+            # Not refused: a sale rung between the two exports explains this,
+            # and the breakdown is still right for the moment it was taken.
+            result.employees_error = (f"staff total ${staff_net:,.2f} differs "
+                                      f"from store net ${store_net:,.2f}")
+            log.warning("[%s] %s", store.name, result.employees_error)
+        log.info("[%s] captured %d employee row(s)", store.name,
+                 len(result.employees))
+    except Exception as e:
+        result.employees = None
+        result.employees_error = f"{type(e).__name__}: {e}"
+        log.error("[%s] EMPLOYEES FAILED: %s", store.name,
+                  result.employees_error)
 
 
 def build_items_digest(results: list[StoreResult], label: str,
@@ -1764,6 +1959,150 @@ def append_history(results: list[StoreResult]) -> None:
     log.info("history.csv now holds %d row(s)", len(kept) + len(fresh))
 
 
+STAFF_HISTORY = DATA / "staff_history.csv"
+STAFF_COLS = ["business_day", "store", "employee", "captured_at",
+              "gross_sales", "discounts", "returns", "net_sales",
+              "transactions"]
+
+
+def append_staff_history(results: list[StoreResult]) -> None:
+    """
+    One row per employee per store per day, so net sales by person can be
+    tracked over time. Same rules as history.csv: re-running a day replaces
+    that store's rows for that day, and the file is swapped in atomically.
+    Like history.csv it is never pruned.
+    """
+    keys = {(r.business_day, r.store) for r in results
+            if r.ok and r.employees is not None}
+    if not keys:
+        return
+    fresh = [
+        {"business_day": r.business_day, "store": r.store,
+         "employee": e.name,
+         "captured_at": datetime.now().isoformat(timespec="seconds"),
+         "gross_sales": f"{e.gross_sales:.2f}", "discounts": f"{e.discounts:.2f}",
+         "returns": f"{e.returns:.2f}", "net_sales": f"{e.net_sales:.2f}",
+         "transactions": e.transactions}
+        for r in results if (r.business_day, r.store) in keys
+        for e in r.employees
+    ]
+    old: list[dict] = []
+    if STAFF_HISTORY.exists():
+        with STAFF_HISTORY.open(newline="", encoding="utf-8") as fh:
+            old = list(csv.DictReader(fh))
+    kept = [row for row in old
+            if (row.get("business_day"), row.get("store")) not in keys]
+    tmp = STAFF_HISTORY.with_suffix(".tmp")
+    with tmp.open("w", newline="", encoding="utf-8") as fh:
+        w = csv.DictWriter(fh, fieldnames=STAFF_COLS, extrasaction="ignore")
+        w.writeheader()
+        for row in kept + fresh:
+            w.writerow(row)
+    os.replace(tmp, STAFF_HISTORY)
+    log.info("staff_history.csv now holds %d row(s)", len(kept) + len(fresh))
+
+
+def last_sunday(today: date) -> date:
+    """The Sunday that ends the most recent Mon-Sun week (today, if Sunday)."""
+    return today - timedelta(days=(today.weekday() + 1) % 7)
+
+
+def build_weekly_digest(results: list[StoreResult], start: date,
+                        end: date) -> tuple[str, str, bool]:
+    """
+    (subject, body, ok) for the end-of-week report: net per employee per
+    shop, each shop's net, the combined net, and every employee's total
+    across both shops.
+    """
+    lines: list[str] = []
+    ok = True
+    combined = 0.0
+    people: dict[str, dict[str, float]] = {}
+    names: dict[str, str] = {}
+    for r in results:
+        if not r.ok:
+            ok = False
+            lines += [f"{r.store}: CAPTURE FAILED -- {r.error}", ""]
+            continue
+        net = to_float(r.metrics.get("net_sales", "")) or 0.0
+        combined += net
+        lines.append(r.store)
+        lines.append(f"  {'Net Sales':<17}${net:,.2f}")
+        for key in ("gross_sales", "transactions"):
+            v = to_float(r.metrics.get(key, ""))
+            if v is not None:
+                lines.append(f"  {key.replace('_', ' ').title():<17}"
+                             + (f"${v:,.2f}" if key in MONEY_KEYS else f"{v:g}"))
+        lines += staff_lines(r)
+        lines.append("")
+        if r.employees is None:
+            ok = False
+        for e in r.employees or []:
+            k = e.name.casefold()
+            names.setdefault(k, e.name)
+            by_store = people.setdefault(k, {})
+            by_store[r.store] = by_store.get(r.store, 0.0) + e.net_sales
+
+    if len([r for r in results if r.ok]) > 1:
+        lines.append(f"COMBINED NET    ${combined:,.2f}")
+        lines.append("")
+        lines.append("Staff, both shops (net)")
+        for k, by_store in sorted(people.items(),
+                                  key=lambda kv: -sum(kv[1].values())):
+            lines.append(f"  {names[k][:18]:<18}"
+                         f"{f'${sum(by_store.values()):,.2f}':>11}")
+            if len(by_store) > 1:
+                lines.append("    " + ", ".join(
+                    f"{s} ${v:,.2f}" for s, v in by_store.items()))
+    subject = f"Week {start:%a %m/%d} - {end:%a %m/%d}  net ${combined:,.0f}"
+    if not ok:
+        subject = "[CHECK] " + subject
+    return subject, "\n".join(lines), ok
+
+
+def weekly_report(end: date, headless: bool
+                  ) -> tuple[str, str, bool, pathlib.Path | None]:
+    """
+    (subject, body, ok, items sheet) for the Mon-Sun week ending `end`.
+    Builds, never sends -- shared by the Sunday timer and the bots.
+    """
+    start = end - timedelta(days=6)
+    stores = get_stores()
+    results = [run_store(s, start, end, headless=headless) for s in stores]
+    items = [run_store_items(s, start, end, headless=headless) for s in stores]
+    subject, body, ok = build_weekly_digest(results, start, end)
+
+    failed_items = [r for r in items if not r.ok]
+    if failed_items:
+        ok = False
+        body += "\n\nItem sales FAILED for " + ", ".join(
+            f"{r.store} ({r.error})" for r in failed_items)
+    return subject, body, ok, write_items_file(items, start, end)
+
+
+def run_weekly(end: date, headless: bool, send: bool) -> int:
+    """
+    The Sunday-night report for the Mon-Sun week ending `end`: the staff and
+    net-sales summary as a message, then the full item list as a spreadsheet.
+    """
+    start = end - timedelta(days=6)
+    subject, body, ok, sheet = weekly_report(end, headless)
+
+    if not send:
+        print(f"{subject}\n{body}\n\n[items file: {sheet}]")
+        return 0 if ok else 1
+
+    errors = notify.send_all(subject, body, body, ok)
+    if sheet is not None:
+        errors += notify.send_document_all(
+            sheet, f"Item sales {start:%m/%d} - {end:%m/%d}, both shops")
+    for e in errors:
+        log.error("DELIVERY ERROR %s", e)
+    if not ok:
+        return 1
+    return 3 if errors else 0
+
+
 # Which metrics are currency. The CSV exports bare numbers ("1234.56"), so the
 # digest adds the symbol -- otherwise a ticket count and a dollar total look
 # identical at a glance on a phone.
@@ -1798,6 +2137,7 @@ def build_digest(results: list[StoreResult], day: date,
     long_lines: list[str] = []
     short_lines: list[str] = []
     total = 0.0
+    total_net = 0.0
 
     for r in results:
         if not r.ok:
@@ -1819,20 +2159,47 @@ def build_digest(results: list[StoreResult], day: date,
                 long_lines.append(
                     f"  {key.replace('_', ' ').title():<17}"
                     f"{fmt_metric(key, r.metrics[key])}")
+        long_lines += [f"  ! {n}" for n in r.notes]
+        long_lines += staff_lines(r)
         long_lines.append("")
-        short_lines.append(f"{r.store} {gross}{mark}")
+        net = to_float(r.metrics.get("net_sales", ""))
+        short_lines.append(f"{r.store} {gross}"
+                           + (f" net ${net:,.2f}" if net is not None else "")
+                           + mark)
         try:
             total += float(re.sub(r"[^\d.\-]", "", gross))
         except ValueError:
             pass
+        total_net += net or 0.0
 
     if total:
-        subject += f"  ${total:,.0f}"
+        # The headline is NET: it is the figure both shops are tracked on.
+        subject += (f"  net ${total_net:,.0f}" if total_net
+                    else f"  ${total:,.0f}")
         long_lines.append(f"COMBINED GROSS  ${total:,.2f}")
+        if total_net:
+            long_lines.append(f"COMBINED NET    ${total_net:,.2f}")
         if len([r for r in results if r.ok]) > 1:
-            short_lines.append(f"TOTAL ${total:,.2f}")
+            short_lines.append(f"TOTAL ${total:,.2f} net ${total_net:,.2f}")
 
     return subject, "\n".join(short_lines), "\n".join(long_lines)
+
+
+def staff_lines(r: StoreResult) -> list[str]:
+    """Who worked and what they sold, net. Shown under each store."""
+    if r.employees is None:
+        if r.employees_error:
+            return [f"  Staff: breakdown unavailable ({r.employees_error})"]
+        return []
+    if not r.employees:
+        return ["  Staff: no sales rung"]
+    lines = ["  Staff (net sales)"]
+    for e in r.employees:
+        lines.append(f"    {e.name[:18]:<18}{f'${e.net_sales:,.2f}':>11}"
+                     f"  {e.transactions} tix")
+    if r.employees_error:
+        lines.append(f"    ! {r.employees_error}")
+    return lines
 
 
 def deliver(results: list[StoreResult], day: date,
@@ -2014,6 +2381,13 @@ def main() -> int:
     ap.add_argument("--items", action="store_true",
                     help="pull Item Sales (reportType=is) instead of Daily "
                          "Summary; prints top items, does not write history")
+    ap.add_argument("--weekly", action="store_true",
+                    help="end-of-week report for Mon-Sun ending the most "
+                         "recent Sunday (or --date): staff net sales per "
+                         "shop plus the item sales spreadsheet")
+    ap.add_argument("--no-send", action="store_true",
+                    help="print the digest instead of sending it, and write "
+                         "no history -- for testing against the live portal")
     ap.add_argument("--rotate-dry-run", action="store_true",
                     help="if Silver forces a password change, fill the form "
                          "and check Save enables, but do not click it")
@@ -2032,6 +2406,12 @@ def main() -> int:
         return 0
     if args.test_notify:
         return test_notify()
+
+    if args.weekly:
+        end = (date.fromisoformat(args.date) if args.date
+               else last_sunday(date.today()))
+        log.info("=== weekly run for %s..%s ===", end - timedelta(days=6), end)
+        return run_weekly(end, headless=not args.show, send=not args.no_send)
 
     if args.date:
         day = date.fromisoformat(args.date)
@@ -2055,7 +2435,15 @@ def main() -> int:
 
     results = [run_store(s, day, day, headless=not args.show)
                for s in get_stores()]
+    if args.no_send:
+        subject, _, long_body = build_digest(results, day)
+        print(f"{subject}\n{long_body}")
+        return 0 if all(r.ok for r in results) else 1
     append_history(results)
+    try:
+        append_staff_history(results)
+    except Exception as e:
+        log.error("staff_history.csv not updated: %s: %s", type(e).__name__, e)
 
     # Keep the raw page text from the last run around. Written BEFORE delivery
     # so a send failure never costs us the capture we just paid for.

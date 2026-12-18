@@ -157,7 +157,21 @@ you need it.
 python silver_report.py --date 2026-08-15 --show    # visible browser
 python silver_report.py                             # yesterday
 python silver_report.py --today
+python silver_report.py --date 2026-08-15 --no-send # print, send nothing, record nothing
+python silver_report.py --weekly                    # Mon-Sun week ending last Sunday
 ```
+
+Each store's digest also lists who rang sales that day and their net, from the
+Employee Activity report (`reportType=ca`). That export is headerless too, so it
+gets the same treatment: every row must satisfy gross − discounts − returns =
+net, and the employee nets must add up to the report's own total. If the
+breakdown fails, the digest still goes out and says so; the store totals never
+depend on it. Daily rows are kept in `staff_history.csv`, one per employee per
+store per day, which like `history.csv` is never pruned.
+
+`--weekly` sends net sales per employee per store, each store's net, the
+combined net and each employee's total across stores, then attaches the full
+Item Sales sheet for the week.
 
 Compare the first run against the portal by eye. The script refuses to continue
 unless the requested date actually appears in the report frame, which catches
@@ -236,6 +250,26 @@ OnCalendar=Sun,Mon,Tue,Wed,Thu 20:15
 OnCalendar=Fri,Sat 21:15
 Persistent=false
 ```
+
+A third timer sends the weekly report once Sunday's close digest has finished.
+`After=` makes it wait for a close run that is still going, so the two never log
+in to the same store account at once:
+
+```ini
+# /etc/systemd/system/silver-weekly.timer
+[Timer]
+OnCalendar=Sun 20:30
+Persistent=true
+
+# /etc/systemd/system/silver-weekly.service
+[Unit]
+After=silver-close.service
+[Service]
+ExecStart=/opt/silver/.venv/bin/python /opt/silver/silver_report.py --weekly
+```
+
+`--weekly` always reports the most recent Mon–Sun week, so a run that fires
+late on Monday after downtime still covers the right days.
 
 The overnight unit runs with `--quiet-unless-failed` and `Persistent=true`, so a
 run missed while the machine was off happens on next boot. Set the machine's
@@ -319,6 +353,7 @@ Everything downstream is shape-independent.
 | `silver_report.py` | The job. Log in, export, parse, verify, record, send. |
 | `notify.py` | Delivery: Telegram, email, carrier SMS, Twilio SMS, WhatsApp. |
 | `bot.py` | Telegram bot for ad-hoc date-range queries. |
+| `discord_bot.py` | The same queries as Discord slash commands (`/sales`, `/items`, `/weekly`, `/history`). |
 | `recon.py` | Discovery helper for adapting to a different portal or report. |
 | `scheduler.py` | Clock for the Docker path. |
 | `env.example` | Config template, heavily commented. |
